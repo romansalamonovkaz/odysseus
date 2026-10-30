@@ -814,7 +814,41 @@ def _compact_tool_line(name: str, section: str) -> str:
     return f"- `{name}` — " + lines[0][:160]
 
 
-def _assemble_prompt(tool_names: set, disabled_tools: set = None, compact: bool = False) -> str:
+# Fork 2026-10-30: the composer's «Веб» toggle removes web_search/web_fetch from
+# the turn, but nothing in the prompt said so, so the model answered "web search
+# is broken" for a working search that the user had simply switched off. This
+# block names the toggle so the answer is actionable instead of false.
+_WEB_TOGGLE_HINT = (
+    "## Web tools are switched off for this turn\n"
+    "This request needs the internet, but `web_search` and `web_fetch` are not "
+    "available because the user's own «Веб» toggle in the message composer is off. "
+    "Never say that web search is broken, down, or unavailable — it works. Say, in "
+    "the user's language, that they need to switch the «Веб» toggle on (next to the "
+    "input field) and resend. Then answer from what you already know, if useful."
+)
+
+
+def _web_toggle_hint(web_requested: bool, included: set) -> str:
+    """Return the «Веб»-toggle hint, but only for a turn that asked for the internet
+    and ended up with no web tool at all.
+
+    ``web_requested`` must come from the caller's intent selection, not from the
+    tool set: the RAG-less fallback passes every tool name, so inferring "the user
+    wanted the web" from ``tool_names`` would show the hint on every turn.
+    """
+    if not web_requested:
+        return ""
+    if WEB_TOOL_NAMES & included:
+        return ""  # at least one web tool survived — nothing to explain
+    return _WEB_TOGGLE_HINT
+
+
+def _assemble_prompt(
+    tool_names: set,
+    disabled_tools: set = None,
+    compact: bool = False,
+    web_requested: bool = False,
+) -> str:
     """Build the system prompt with only the specified tools included."""
     disabled = disabled_tools or set()
     included = tool_names - disabled
@@ -832,6 +866,9 @@ def _assemble_prompt(tool_names: set, disabled_tools: set = None, compact: bool 
             _API_AGENT_RULES,
         ]
         parts.extend(_domain_rules_for_tools(included))
+        _hint = _web_toggle_hint(web_requested, included)
+        if _hint:
+            parts.append(_hint)
         return "\n\n".join(parts)
 
     parts = [_AGENT_PREAMBLE]
@@ -859,6 +896,9 @@ def _assemble_prompt(tool_names: set, disabled_tools: set = None, compact: bool 
 
     parts.append(_AGENT_RULES)
     parts.extend(_domain_rules_for_tools(included))
+    _hint = _web_toggle_hint(web_requested, included)
+    if _hint:
+        parts.append(_hint)
     return "\n\n".join(parts)
 
 
@@ -2637,7 +2677,16 @@ def _build_base_prompt(
         tool_names = set(relevant_tools) | {"ask_user", "update_plan"}
         if needs_admin:
             tool_names |= _ADMIN_TOOLS
-        agent_prompt = _assemble_prompt(tool_names, disabled, compact=compact)
+        # Fork 2026-10-30: only this branch knows the turn asked for the web —
+        # `relevant_tools` carries web tools when the intent classifier selected
+        # the web domain. The fallback below passes every tool, so it must not
+        # infer the same thing.
+        agent_prompt = _assemble_prompt(
+            tool_names,
+            disabled,
+            compact=compact,
+            web_requested=bool(WEB_TOOL_NAMES & set(relevant_tools)),
+        )
     else:
         # Fallback: full prompt (RAG unavailable)
         agent_prompt = AGENT_SYSTEM_PROMPT
