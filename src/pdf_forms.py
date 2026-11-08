@@ -14,7 +14,8 @@ from typing import Any
 # without it; calling these functions without PyMuPDF raises a clear error.
 # See requirements-optional.txt.
 try:
-    import fitz  # PyMuPDF — optional, AGPL-3.0
+    # Fork 2026-11-08: canonical module name — PyMuPDF 2.x deprecates `fitz`.
+    import pymupdf as fitz  # PyMuPDF — optional, AGPL-3.0
 except ImportError:  # pragma: no cover
     fitz = None
 

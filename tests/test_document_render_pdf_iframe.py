@@ -184,8 +184,8 @@ async def test_render_pdf_returns_503_when_pymupdf_missing(monkeypatch, test_db)
     real_import = builtins.__import__
 
     def fake_import(name, *args, **kwargs):
-        if name == "fitz":
-            raise ImportError("No module named 'fitz'")
+        if name == "pymupdf":
+            raise ImportError("No module named 'pymupdf'")
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", fake_import)
@@ -213,8 +213,8 @@ async def test_render_pdf_503_runs_before_file_io(monkeypatch, test_db, tmp_path
     real_import = builtins.__import__
 
     def fake_import(name, *args, **kwargs):
-        if name == "fitz":
-            raise ImportError("No module named 'fitz'")
+        if name == "pymupdf":
+            raise ImportError("No module named 'pymupdf'")
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", fake_import)

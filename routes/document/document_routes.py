@@ -1246,7 +1246,8 @@ def setup_document_routes(session_manager, upload_handler=None) -> APIRouter:
         """
         import base64
         import json
-        import fitz
+        # Fork 2026-11-08: canonical module name — PyMuPDF 2.x deprecates `fitz`.
+        import pymupdf as fitz
         from src.pdf_form_doc import find_source_upload_id
         from src.document_processor import _resolve_vl_model, _load_vl_settings
         from src.llm_core import llm_call_async
