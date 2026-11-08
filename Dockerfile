@@ -122,6 +122,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3.13 \
     && rm -rf /var/lib/apt/lists/* \
     && /usr/bin/python3.13 --version
 
+# Fork 2026-11-08: this instance serves the PDF viewer and form-filling, which
+# need PyMuPDF (optional upstream so the default image stays MIT-core; AGPL-3.0
+# accepted for this personal deployment). Installed here rather than via
+# INSTALL_OPTIONAL so the other optional extras (whisper/TTS/markitdown/ddgs)
+# don't ride along. Late layer, so the pip layers above stay cached.
+RUN pip install --no-cache-dir PyMuPDF==2.1
+
 # Copy app code
 COPY . .
 
