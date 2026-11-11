@@ -52,6 +52,16 @@ def compose_task_relevant_tools(rag_tools, assistant_always, disabled_tools):
     return tools
 
 
+# Fork 2026-11-19: scheduled tasks run with nobody watching and do not go through the agent
+# rules, so the unattended contract lives in their default prompt itself.
+_SCHEDULED_TASK_DEFAULT_PROMPT = (
+    "You are a helpful assistant executing a scheduled task. Use available tools to complete the task thoroughly.\n\n"
+    "Nobody is watching this run. Take the most reasonable reading of the task, state which one at the top, and "
+    "carry on — do not stop to ask questions. If a decision is irreversible and could reasonably go either way, "
+    "prepare everything, state the decision, and stop there. If a step fails, do the rest of the task anyway and "
+    "say in the result what did not work. Finish with the result itself, not a recap of steps."
+)
+
 # ── Shared TTL cache (singleflight) ────────────────────────────────────────
 # Multiple scheduled tasks firing in the same minute often need the same
 # external data (Miniflux unreads, MCP tool snapshots, etc.). This cache
@@ -1576,7 +1586,7 @@ class TaskScheduler:
         system_prompt = (
             (crew.personality or "").strip()
             if crew and crew.personality
-            else "You are a helpful assistant executing a scheduled task. Use available tools to complete the task thoroughly."
+            else _SCHEDULED_TASK_DEFAULT_PROMPT
         )
         char_id = (getattr(task, "character_id", None) or "").strip()
         if char_id:
@@ -1864,7 +1874,7 @@ class TaskScheduler:
         """Run the full agent loop with tool access, collecting the final text."""
         from src.agent_loop import stream_agent_loop
 
-        system_content = system_prompt or "You are a helpful assistant executing a scheduled task. Use available tools to complete the task thoroughly."
+        system_content = system_prompt or _SCHEDULED_TASK_DEFAULT_PROMPT
         user_content = override_user_message or task.prompt
         # Build the message list. The datetime context message (user-role) is
         # inserted immediately before the task prompt so the system prefix stays
