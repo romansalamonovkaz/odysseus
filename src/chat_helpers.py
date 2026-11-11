@@ -56,6 +56,10 @@ _VISION_MODEL_KEYWORDS = (
     "gemma-3", "gemma3", "gemma-4", "gemma4",
     "llama-4", "llama4",
     "mistral-small-3.1", "mistral-small3.1", "mistral-small-3.2", "mistral-small3.2",
+    # Mistral Large 4 / Medium 3.x / Small 2603 accept images natively but
+    # their ids carry no vision/vl token, so without these the image is
+    # silently swapped for a caption (same class of bug as gemma3 above).
+    "mistral-large", "mistral-medium-3", "mistral-medium-latest", "mistral-small-2603",
     # Microsoft Phi-4 ships a dedicated multimodal variant ("phi-4-multimodal-instruct")
     # but users often load it under the bare "phi-4" or "phi4" Ollama tag.
     "phi-4", "phi4",
