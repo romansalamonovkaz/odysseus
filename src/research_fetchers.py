@@ -13,6 +13,9 @@ Configuration (all optional):
   settings ``research_fetcher``: "auto" (default) or "builtin" to disable.
   env ``CRAWL4AI_URL``      — base URL of a crawl4ai server (overrides MCP row).
   env ``FIRECRAWL_API_KEY`` — Firecrawl key (overrides MCP row).
+  env ``FIRECRAWL_API_URL`` — base URL of a self-hosted Firecrawl (default
+                              https://api.firecrawl.dev); when set, an empty key
+                              still enables the backend.
   env ``CRW_URL``           — base URL of a self-hosted CRW server (fastcrw/crw);
                               ``CRW_API_KEY`` is sent as a Bearer token if set.
   env ``JINA_API_KEY``      — optional Jina Reader key (higher rate limits).
@@ -40,7 +43,13 @@ _discovery_cache: Tuple[float, Optional[str], Optional[str]] = (0.0, None, None)
 
 
 def _discover_backends() -> Tuple[Optional[str], Optional[str]]:
-    """Return (crawl4ai_base_url, firecrawl_api_key), cached for a minute."""
+    """Return (crawl4ai_base_url, firecrawl_api_key), cached for a minute.
+
+    ``firecrawl_api_key`` may be an empty string when ``FIRECRAWL_API_URL``
+    points at a self-hosted instance (no key required): the empty string is
+    truthy enough to keep the backend in the chain, and the Bearer header is
+    omitted for it.
+    """
     global _discovery_cache
     now = time.monotonic()
     if now - _discovery_cache[0] < _DISCOVERY_TTL:
@@ -48,6 +57,8 @@ def _discover_backends() -> Tuple[Optional[str], Optional[str]]:
 
     crawl4ai_url = (os.environ.get("CRAWL4AI_URL") or "").strip() or None
     firecrawl_key = (os.environ.get("FIRECRAWL_API_KEY") or "").strip() or None
+    if not firecrawl_key and (os.environ.get("FIRECRAWL_API_URL") or "").strip():
+        firecrawl_key = ""
 
     if not crawl4ai_url or not firecrawl_key:
         try:
@@ -108,9 +119,10 @@ def _fetch_crawl4ai(base: str, url: str, timeout: int) -> Optional[Dict]:
 
 
 def _fetch_firecrawl(api_key: str, url: str, timeout: int) -> Optional[Dict]:
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     resp = httpx.post(
         "https://api.firecrawl.dev/v2/scrape",
-        headers={"Authorization": f"Bearer {api_key}"},
+        headers=headers,
         json={"url": url, "formats": ["markdown"], "onlyMainContent": True,
               "removeBase64Images": True},
         timeout=timeout,
@@ -190,7 +202,7 @@ def fetch_page_for_research(url: str, timeout: int = 10) -> Dict:
     # Order: CRW first (tiny, fast, static pages), crawl4ai (real browser, JS) picks up the
     # pages CRW returns thin, then metered Firecrawl, Jina as the last resort.
     crw_url = (os.environ.get("CRW_URL") or "").strip() or None
-    backends = [("crw", crw_url), ("crawl4ai", crawl4ai_url), ("firecrawl", firecrawl_key)]
+    backends = [("crw", crw_url), ("crawl4ai", crawl4ai_url), ("firecrawl", firecrawl_key)]  # firecrawl_key may be "" (self-hosted, keyless)
     if (os.environ.get("JINA_READER") or "on").strip().lower() != "off":
         backends.append(("jina", "on"))
 
