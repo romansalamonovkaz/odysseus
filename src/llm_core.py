@@ -1715,6 +1715,17 @@ def _adapt_messages_for_url(url: str, messages: List[Dict]) -> List[Dict]:
     there instead. Other providers keep `content: null` (Gemini/Ollama reject
     tool_calls alongside "", see _sanitize_llm_messages).
     """
+    if url and _host_match(url, "mistral.ai"):
+        # Mistral's OpenAI-compatible API validates message fields strictly
+        # (HTTP 422 extra_forbidden): an assistant turn carrying
+        # `reasoning_content` echoed by the agent loop aborts the next round
+        # once a fallback has pinned Mistral as the primary model (2026-12-21).
+        adapted = []
+        for msg in messages:
+            if isinstance(msg, dict) and any(k in msg for k in _PROVIDER_ONLY_MESSAGE_KEYS):
+                msg = {k: v for k, v in msg.items() if k not in _PROVIDER_ONLY_MESSAGE_KEYS}
+            adapted.append(msg)
+        return adapted
     if not url or not _host_match(url, "api.cloudflare.com"):
         return messages
     adapted = []
@@ -3612,6 +3623,26 @@ def _stream_error_status(err_chunk: Optional[str]) -> Optional[int]:
     return None
 
 
+_DEGENERATE_CONTINUE_PROMPT = (
+    "Твой предыдущий ответ оборвался: ты начал повторять одно и то же. "
+    "Продолжи ответ с места обрыва, не повторяя уже сказанное, и закончи его короче."
+)
+
+
+def _is_degenerate_stream_error(err_chunk: Optional[str]) -> bool:
+    """True for the repetition guard's abort (llm_core._DegenerateStreamGuard)."""
+    return bool(err_chunk) and "started repeating tokens" in err_chunk
+
+
+def _continuation_temperature(value) -> float:
+    """The retry runs cooler than the original request, which is what breaks a token loop."""
+    try:
+        base = float(value)
+    except (TypeError, ValueError):
+        base = float(getattr(LLMConfig, "DEFAULT_TEMPERATURE", 0.7))
+    return max(0.0, min(base, 0.2))
+
+
 def _stream_error_fallback_override(err_chunk: Optional[str]) -> Optional[bool]:
     """Return an adapter's explicit eligibility decision when present."""
 
@@ -3814,6 +3845,8 @@ async def stream_llm_with_fallback(candidates, messages, **kwargs):
         emitted = False
         retried = False
         pending_metadata = []
+        accumulated: List[str] = []       # assistant text already sent, for the loop continuation
+        degenerate_retry = False          # the repetition guard fired once on this candidate
         candidate_messages = messages
         candidate_kwargs = kwargs
         if candidate_request_factory is not None:
@@ -3905,6 +3938,16 @@ async def stream_llm_with_fallback(candidates, messages, **kwargs):
                         else:
                             yield chunk
                         return
+                    if not degenerate_retry and accumulated and _is_degenerate_stream_error(chunk):
+                        # The guard stopped a stuck generation mid-answer. Ask the same model once
+                        # more, cooler, to finish from where it stopped — the person sees a
+                        # complete answer instead of «Model request failed (HTTP 502)».
+                        degenerate_retry = True
+                        logger.warning(
+                            "[degenerate-stream] %s looped after output; retrying once with temperature %s",
+                            model, _continuation_temperature(candidate_kwargs.get("temperature")),
+                        )
+                        break
                     yield chunk
                     continue
 
@@ -3917,6 +3960,8 @@ async def stream_llm_with_fallback(candidates, messages, **kwargs):
                         pass
 
                 delta = event_data.get("delta")
+                if isinstance(delta, str):
+                    accumulated.append(delta)
                 event_type = event_data.get("type")
                 substantive = (
                     isinstance(delta, str) and bool(delta.strip())
@@ -3982,6 +4027,32 @@ async def stream_llm_with_fallback(candidates, messages, **kwargs):
                         type(close_error).__name__,
                     )
 
+        if emitted and degenerate_retry and accumulated:
+            cont_messages = list(candidate_messages) + [
+                {"role": "assistant", "content": "".join(accumulated)},
+                {"role": "user", "content": _DEGENERATE_CONTINUE_PROMPT},
+            ]
+            cont_kwargs = dict(candidate_kwargs)
+            cont_kwargs["temperature"] = _continuation_temperature(cont_kwargs.get("temperature"))
+            cont_stream = stream_llm(url, model, cont_messages, headers=headers, **cont_kwargs)
+            try:
+                async for chunk in cont_stream:
+                    if chunk.startswith("event: error"):
+                        # The continuation looped too — nothing more to salvage.
+                        yield chunk
+                        return
+                    yield chunk
+            finally:
+                close_cont = getattr(cont_stream, "aclose", None)
+                if callable(close_cont):
+                    try:
+                        await close_cont()
+                    except Exception as close_error:
+                        logger.warning(
+                            "[degenerate-stream] failed to close the continuation stream: %s",
+                            type(close_error).__name__,
+                        )
+            return
         if emitted:
             return
         if retried:
