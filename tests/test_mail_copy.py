@@ -117,7 +117,7 @@ def test_chat_reply_also_goes_to_telegram(monkeypatch):
     assert urls == ["https://relay.example/mail-relay", "https://relay.example/tg-relay"]
     tg = sent[1]
     assert tg[2] == {"x-relay-secret": "s3"}
-    assert tg[1] == {"text": "💬 Odysseus: Тема\n\n❓ вопрос?\n\nответ"}
+    assert tg[1] == {"text": "💬 Odysseus: Тема\n\n❓ вопрос?\n\nответ", "format": "markdown"}
 
 
 def test_telegram_only_when_relay_url_set(monkeypatch):
@@ -128,3 +128,11 @@ def test_telegram_only_when_relay_url_set(monkeypatch):
     monkeypatch.setenv("TG_RELAY_URL", "https://relay.example/tg-relay")
     assert mail_copy.send_telegram_copy("x") is True
     assert len(sent) == 1
+
+
+def test_telegram_copy_rich_can_be_disabled(monkeypatch):
+    sent = _capture(monkeypatch)
+    monkeypatch.setenv("MAIL_RELAY_SECRET", "s3")
+    monkeypatch.setenv("TG_RELAY_URL", "https://relay.example/tg-relay")
+    assert mail_copy.send_telegram_copy("x", rich=False) is True
+    assert sent[0][1] == {"text": "x"}  # no format key: relay sends plain parts

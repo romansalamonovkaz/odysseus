@@ -64,11 +64,16 @@ def send_copy(recipient_env: str, subject: str, markdown_body: str, *,
     return True
 
 
-def send_telegram_copy(text: str, *, tag: str = "") -> bool:
+def send_telegram_copy(text: str, *, tag: str = "", rich: bool = True) -> bool:
     """Queue a Telegram copy via the whisper_bot relay (POST /tg-relay).
 
     The relay holds the bot token and a fixed recipient; enabled by TG_RELAY_URL
     (+ the shared MAIL_RELAY_SECRET). Long texts are split by the relay.
+
+    rich=True (default) adds format=markdown: the relay then sends ONE
+    sendRichMessage with the "📋 Копировать текст" / "📄 Скачать TXT" buttons
+    (up to ~30k chars; longer texts fall back to plain parts because Telegram
+    refuses rich messages above 32768 UTF-8 chars).
     """
     url = (os.environ.get("TG_RELAY_URL") or "").strip()
     secret = (os.environ.get("MAIL_RELAY_SECRET") or "").strip()
@@ -78,8 +83,11 @@ def send_telegram_copy(text: str, *, tag: str = "") -> bool:
     def _send():
         import httpx
         try:
+            payload = {"text": text}
+            if rich:
+                payload["format"] = "markdown"
             # The relay paces parts (~1 s each) and waits out Telegram 429s.
-            r = httpx.post(url, json={"text": text}, headers={"x-relay-secret": secret}, timeout=300)
+            r = httpx.post(url, json=payload, headers={"x-relay-secret": secret}, timeout=300)
             if r.status_code == 200:
                 logger.info(f"Telegram copy sent ({tag}, {len(text)} chars)")
             else:
