@@ -2791,8 +2791,6 @@ def _summarize_stream_error(err_chunk: Optional[str]) -> str:
     return "primary model failed"
 
 
-<<<<<<< ours
-=======
 def _combined_fallback_error(primary_model: str, primary_err: str, last_model: str, last_err: str) -> str:
     """Terminal error when every candidate failed: lead with the PRIMARY model's
     reason. Showing only the last fallback's error hid the real cause (e.g. an
@@ -3034,9 +3032,6 @@ def _provider_stream_error_status(error, *, default: int = 400) -> int:
         return 500
 
     return default
-
-
->>>>>>> theirs
 async def stream_llm_with_fallback(candidates, messages, **kwargs):
     """Wrap stream_llm with an ordered fallback chain.
 

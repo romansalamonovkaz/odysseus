@@ -238,10 +238,6 @@ def test_summarize_stream_error():
     assert "400" in llm_core._summarize_stream_error('event: error\ndata: {"status": 400, "text": "nope"}\n\n')
     assert llm_core._summarize_stream_error(None) == "primary model failed"
     assert llm_core._summarize_stream_error("garbage") == "primary model failed"
-<<<<<<< ours
-=======
-
-
 def test_all_candidates_fail_terminal_error_leads_with_primary_reason(monkeypatch):
     # Real incident: Anthropic balance exhausted (400) → fallbacks → last one Groq 413.
     # The user saw only the Groq 413; the terminal error must name the primary cause.
@@ -505,4 +501,3 @@ def test_polza_malformed_tool_call_in_stream_falls_back_to_next_route(monkeypatc
     chunks = _run_fallback(monkeypatch, per_model, fallback_statuses=FOREGROUND_AVAILABILITY_STATUSES)
     assert any('"hello"' in c for c in chunks), chunks
     assert not any(c.startswith("event: error") for c in chunks), chunks
->>>>>>> theirs
