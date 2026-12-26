@@ -2791,6 +2791,252 @@ def _summarize_stream_error(err_chunk: Optional[str]) -> str:
     return "primary model failed"
 
 
+<<<<<<< ours
+=======
+def _combined_fallback_error(primary_model: str, primary_err: str, last_model: str, last_err: str) -> str:
+    """Terminal error when every candidate failed: lead with the PRIMARY model's
+    reason. Showing only the last fallback's error hid the real cause (e.g. an
+    exhausted Anthropic balance surfaced as a Groq 413 'request too large')."""
+    status = None
+    try:
+        for line in (primary_err or "").split("\n"):
+            if line.startswith("data: "):
+                status = json.loads(line[6:]).get("status")
+                break
+    except Exception:
+        pass
+    text = (f"{primary_model}: {_summarize_stream_error(primary_err)} — "
+            f"fallback models also failed (last: {last_model}: {_summarize_stream_error(last_err)})")
+    return f'event: error\ndata: {json.dumps({"status": status or 502, "text": text})}\n\n'
+
+
+# Provider-specific fields a fallback provider may reject: DeepSeek keeps its
+# reasoning in assistant turns as `reasoning_content`; HF router answers 400
+# "property 'messages.N.assistant.reasoning_content' is unsupported".
+_PROVIDER_ONLY_MESSAGE_KEYS = ("reasoning_content", "reasoning", "reasoning_details")
+
+_FALLBACK_REPLY_RULE = (
+    "Ты отвечаешь вместо основной модели. Дай пользователю полный итоговый ответ "
+    "на его языке (обычно русском), опираясь на уже найденное в этом разговоре. "
+    "Не пиши рассуждения, план действий или короткие отписки вроде «Done» — только сам ответ."
+)
+
+
+def _messages_for_fallback(messages):
+    """Copy of the conversation that any OpenAI-compatible fallback accepts.
+
+    2026-10-04: after Novita dropped mid-agent-loop, the HF Qwen fallback 400'd on
+    DeepSeek's `reasoning_content`, and the last fallback (gpt-oss-120b) replied
+    «Done.» with English reasoning only — the user saw no answer at all."""
+    out = []
+    for m in messages or []:
+        if isinstance(m, dict) and any(k in m for k in _PROVIDER_ONLY_MESSAGE_KEYS):
+            m = {k: v for k, v in m.items() if k not in _PROVIDER_ONLY_MESSAGE_KEYS}
+        out.append(m)
+    out.append({"role": "system", "content": _FALLBACK_REPLY_RULE})
+    return out
+
+
+def _stream_error_status(err_chunk: Optional[str]) -> Optional[int]:
+    """Return the integer status from an SSE error chunk when present."""
+
+    if not err_chunk:
+        return None
+    try:
+        for line in err_chunk.split("\n"):
+            if not line.startswith("data: "):
+                continue
+            status = json.loads(line[6:]).get("status")
+            return _normalize_http_status(status)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _stream_error_fallback_override(err_chunk: Optional[str]) -> Optional[bool]:
+    """Return an adapter's explicit eligibility decision when present."""
+
+    if not err_chunk:
+        return None
+    try:
+        for line in err_chunk.split("\n"):
+            if not line.startswith("data: "):
+                continue
+            value = json.loads(line[6:]).get("fallback_eligible")
+            return value if isinstance(value, bool) else None
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _request_factory_error_chunk(error: Exception, status: Optional[int]) -> str:
+    """Convert route-request preparation failures into a safe SSE error."""
+
+    wire_status = status if status is not None else 500
+    payload = {
+        "error": f"Model request preparation failed (HTTP {wire_status})",
+        "status": wire_status,
+    }
+    override = getattr(error, "fallback_eligible", None)
+    if isinstance(override, bool):
+        payload["fallback_eligible"] = override
+    elif status is None:
+        # An unclassified internal/configuration failure must never become an
+        # availability fallback merely because its safe wire status is 500.
+        payload["fallback_eligible"] = False
+    return f'event: error\ndata: {json.dumps(payload)}\n\n'
+
+
+# Symbolic-only rate-limit statuses providers emit without a numeric code.
+# RESOURCE_EXHAUSTED is the gRPC/Google symbol for 429; the other two appear
+# in OpenAI-compatible proxies. Any other symbolic status still fails closed.
+_SYMBOLIC_RATE_LIMIT_STATUSES = frozenset({
+    "RATE_LIMITED",
+    "RATE_LIMIT_EXCEEDED",
+    "RESOURCE_EXHAUSTED",
+})
+
+
+# Fork 2026-10-24: polza.ai reports an empty balance inside a 200 stream as
+# {"error": "Недостаточно средств. … пополните баланс.", "status": 400}. The
+# 400 is not about the request: the same model on the next paid route answers.
+_BALANCE_EXHAUSTED_MARKERS = (
+    "недостаточно средств",
+    "пополните баланс",
+    "insufficient balance",
+    "insufficient_balance",
+    "insufficient funds",
+)
+
+
+# Fork 2026-10-30: DeepSeek sometimes emits its tool call as raw DSML text; polza.ai catches it and answers
+# {"error": "Провайдер вернул некорректный вызов инструмента. Повторите запрос или выберите другую модель.", "status": 400}.
+# The request itself is fine (the same tool request passes on retry), so this is a failed route, not a bad request:
+# report it as 502 so the next foreground candidate answers instead of the agent stopping on «HTTP 400».
+_MALFORMED_TOOL_CALL_MARKERS = (
+    "некорректный вызов инструмента",
+)
+
+
+def _is_malformed_tool_call_text(error) -> bool:
+    if isinstance(error, dict):
+        text = " ".join(str(error.get(key) or "") for key in ("type", "code", "message", "error"))
+    else:
+        text = str(error or "")
+    text = text.lower()
+    return any(marker in text for marker in _MALFORMED_TOOL_CALL_MARKERS)
+
+
+def _is_balance_exhausted_text(error) -> bool:
+    if isinstance(error, dict):
+        text = " ".join(str(error.get(key) or "") for key in ("type", "code", "message", "error"))
+    else:
+        text = str(error or "")
+    text = text.lower()
+    return any(marker in text for marker in _BALANCE_EXHAUSTED_MARKERS)
+
+
+def _upstream_http_error_status(status_code: int, raw) -> int:
+    """HTTP status of a failed upstream response, with an empty balance reported as 402.
+
+    Fork 2026-10-24: a provider that answers a real HTTP 400/403 with a balance
+    message (polza.ai body ``{"error": "Недостаточно средств…", "status": 400}``)
+    is unavailable, not rejecting the request, so the next route should answer.
+    The body is JSON-decoded first: escaped Cyrillic never matches as raw text.
+    """
+
+    if status_code not in (400, 403):
+        return status_code
+    body = raw
+    if isinstance(raw, (str, bytes)):
+        try:
+            body = json.loads(raw)
+        except (ValueError, TypeError):
+            body = raw
+    candidates = [body]
+    if isinstance(body, dict):
+        candidates.append(body.get("error"))
+    if any(_is_balance_exhausted_text(c) for c in candidates if c):
+        return 402
+    if status_code == 400 and any(_is_malformed_tool_call_text(c) for c in candidates if c):
+        return 502   # Fork 2026-10-30: see _MALFORMED_TOOL_CALL_MARKERS
+    return status_code
+
+
+def _provider_stream_error_status(error, *, default: int = 400) -> int:
+    """Classify structured provider stream errors without making them eligible by default.
+
+    Some streaming APIs report an HTTP 200 handshake and put the real failure
+    in a later event. Unknown application errors are request failures, not
+    availability evidence; only explicit transient/server markers become 5xx
+    or rate-limit statuses.
+    """
+
+    if _is_balance_exhausted_text(error):
+        return 402
+    if _is_malformed_tool_call_text(error):
+        return 502   # Fork 2026-10-30: see _MALFORMED_TOOL_CALL_MARKERS
+
+    if isinstance(error, dict):
+        # A structured numeric status is authoritative. Text heuristics are
+        # only a fallback for providers that omit it.
+        saw_explicit_status = False
+        symbolic_rate_limited = False
+        for key in ("status", "status_code", "http_status", "code"):
+            if key not in error:
+                continue
+            value = error.get(key)
+            if value is None:
+                continue
+            # Google-style errors use a symbolic ``status`` together with a
+            # numeric HTTP ``code``.  A symbolic ``code`` remains part of the
+            # marker heuristics below; it is not itself an explicit status.
+            if key != "code":
+                saw_explicit_status = True
+            if (
+                key == "status"
+                and isinstance(value, str)
+                and value.strip().upper() in _SYMBOLIC_RATE_LIMIT_STATUSES
+            ):
+                # Only availability evidence when no numeric status follows:
+                # a payload pairing a symbolic status with e.g. code=401 must
+                # surface the numeric truth, not advance fallback.
+                symbolic_rate_limited = True
+                continue
+            status = _normalize_http_status(value)
+            if status is not None:
+                return status
+        if symbolic_rate_limited:
+            return 429
+        if saw_explicit_status:
+            return default
+        marker = " ".join(str(error.get(key) or "") for key in ("type", "code", "message")).lower()
+    else:
+        marker = str(error or "").lower()
+
+    if "insufficient_quota" in marker or "billing" in marker:
+        return 402
+    if any(token in marker for token in ("authentication", "unauthorized", "invalid api key", "invalid_api_key")):
+        return 401
+    if any(token in marker for token in ("permission", "forbidden")):
+        return 403
+    if any(token in marker for token in ("not_found", "not found", "unknown model")):
+        return 404
+    if any(token in marker for token in ("invalid_request", "invalid request", "unsupported", "malformed", "bad request")):
+        return 400
+    if any(token in marker for token in ("rate_limit", "rate limit", "too many requests")):
+        return 429
+    if any(token in marker for token in ("overloaded", "over capacity")):
+        return 529
+    if any(token in marker for token in ("timeout", "timed out")):
+        return 504
+    if any(token in marker for token in ("api_error", "server_error", "server error", "internal error", "temporarily unavailable")):
+        return 500
+
+    return default
+
+
+>>>>>>> theirs
 async def stream_llm_with_fallback(candidates, messages, **kwargs):
     """Wrap stream_llm with an ordered fallback chain.
 

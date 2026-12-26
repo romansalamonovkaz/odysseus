@@ -238,3 +238,271 @@ def test_summarize_stream_error():
     assert "400" in llm_core._summarize_stream_error('event: error\ndata: {"status": 400, "text": "nope"}\n\n')
     assert llm_core._summarize_stream_error(None) == "primary model failed"
     assert llm_core._summarize_stream_error("garbage") == "primary model failed"
+<<<<<<< ours
+=======
+
+
+def test_all_candidates_fail_terminal_error_leads_with_primary_reason(monkeypatch):
+    # Real incident: Anthropic balance exhausted (400) → fallbacks → last one Groq 413.
+    # The user saw only the Groq 413; the terminal error must name the primary cause.
+    def per_model(model):
+        if model == "primary":
+            return ['event: error\ndata: {"status": 400, "text": "Your credit balance is too low"}\n\n']
+        return ['event: error\ndata: {"status": 413, "text": "Request too large for model gpt-oss-20b"}\n\n']
+    chunks = _run_fallback(monkeypatch, per_model)
+    errs = [c for c in chunks if c.startswith("event: error")]
+    assert len(errs) == 1, chunks
+    payload = json.loads(errs[0].split("data: ", 1)[1])
+    assert payload["status"] == 400
+    assert payload["text"].startswith("primary: HTTP 400: Your credit balance is too low")
+    assert "backup" in payload["text"] and "413" in payload["text"]
+
+
+def test_single_candidate_error_passes_through_unchanged(monkeypatch):
+    async def fake_stream(url, model, messages, **kw):
+        yield 'event: error\ndata: {"status": 503, "text": "down"}\n\n'
+    monkeypatch.setattr(llm_core, "stream_llm", fake_stream)
+
+    async def run():
+        return [c async for c in llm_core.stream_llm_with_fallback([("u1", "only", {})], [])]
+
+    out = asyncio.run(run())
+    assert out == ['event: error\ndata: {"status": 503, "text": "down"}\n\n']
+
+
+def test_fallback_candidates_get_clean_messages_and_reply_rule(monkeypatch):
+    """2026-10-04: HF router 400'd on DeepSeek's reasoning_content in history, and the
+    last fallback answered «Done.» + English reasoning. Fallbacks get the history
+    without provider-only fields plus a rule to give the final answer in the user's language."""
+    seen = {}
+
+    async def fake_stream(url, model, messages, **kw):
+        seen[model] = messages
+        if model == "primary":
+            yield 'event: error\ndata: {"status": 503, "text": "Cannot reach api.novita.ai"}\n\n'
+            return
+        yield 'data: {"delta": "ответ"}\n\n'
+        yield "data: [DONE]\n\n"
+    monkeypatch.setattr(llm_core, "stream_llm", fake_stream)
+    history = [{"role": "user", "content": "вопрос"},
+               {"role": "assistant", "content": "", "reasoning_content": "thinking…", "tool_calls": []}]
+
+    async def run():
+        return [c async for c in llm_core.stream_llm_with_fallback(
+            [("u1", "primary", {}), ("u2", "backup", {})], history)]
+
+    asyncio.run(run())
+    assert seen["primary"] is history                      # primary gets the original, untouched
+    assert "reasoning_content" in history[1]
+    backup = seen["backup"]
+    assert all("reasoning_content" not in m for m in backup)
+    assert backup[1]["tool_calls"] == []                    # other fields kept
+    assert backup[-1]["role"] == "system" and "итоговый ответ" in backup[-1]["content"]
+
+
+def test_foreground_policy_falls_back_on_402_payment_required(monkeypatch):
+    """Fork 2026-10-14: an empty provider balance (polza.ai 402) must hand the turn to the next
+    route of the same model, under the strict foreground policy statuses."""
+    from src.foreground_model_routing import FOREGROUND_AVAILABILITY_STATUSES
+
+    def per_model(model):
+        if model == "primary":
+            return ['event: error\ndata: {"status": 402, "error": "Insufficient balance"}\n\n']
+        return ['data: {"delta": "hello"}\n\n', "data: [DONE]\n\n"]
+    chunks = _run_fallback(monkeypatch, per_model, fallback_statuses=FOREGROUND_AVAILABILITY_STATUSES)
+    assert any('"hello"' in c for c in chunks), chunks
+    assert not any(c.startswith("event: error") for c in chunks), chunks
+
+
+def test_foreground_policy_still_strict_on_401(monkeypatch):
+    from src.foreground_model_routing import FOREGROUND_AVAILABILITY_STATUSES
+
+    def per_model(model):
+        if model == "primary":
+            return ['event: error\ndata: {"status": 401, "error": "invalid key"}\n\n']
+        return ['data: {"delta": "hello"}\n\n', "data: [DONE]\n\n"]
+    chunks = _run_fallback(monkeypatch, per_model, fallback_statuses=FOREGROUND_AVAILABILITY_STATUSES)
+    assert any(c.startswith("event: error") for c in chunks), chunks
+    assert not any('"hello"' in c for c in chunks), chunks
+
+
+@pytest.mark.parametrize("error", [
+    "Недостаточно средств. Требуется: 1.00 ₽, доступно: 0.94 ₽ (баланс: 0.94 ₽, "
+    "зарезервировано: 0.00 ₽). Пожалуйста, пополните баланс.",
+    {"status": 400, "message": "Недостаточно средств. Пожалуйста, пополните баланс."},
+    {"code": "INSUFFICIENT_BALANCE", "message": "balance too low"},
+])
+def test_provider_empty_balance_is_payment_required(error):
+    # polza.ai sends this inside a 200 stream with status 400; it must become
+    # 402 so foreground fallback moves to the same model on the next route.
+    assert llm_core._provider_stream_error_status(error) == 402
+
+
+def test_provider_plain_bad_request_text_stays_400():
+    assert llm_core._provider_stream_error_status("Неверный запрос: bad request") == 400
+
+
+_POLZA_EMPTY_BALANCE = (
+    "Недостаточно средств. Требуется: 1.00 ₽, доступно: 0.94 ₽ (баланс: 0.94 ₽, "
+    "зарезервировано: 0.00 ₽). Пожалуйста, пополните баланс."
+)
+
+
+@pytest.mark.parametrize("error, expected", [
+    ({"error": "Недостаточно средств"}, 402),
+    ({"status": 400, "error": "invalid_request", "message": "bad request"}, 400),
+    ({"code": "invalid_api_key", "message": "check your account balance page"}, 401),
+])
+def test_provider_balance_markers_scan_error_field_without_false_positives(error, expected):
+    assert llm_core._provider_stream_error_status(error) == expected
+
+
+def test_polza_empty_balance_in_200_stream_falls_back_to_next_route(monkeypatch):
+    """End to end: polza's in-stream balance event, as the adapter turns it into an
+    error chunk, must hand the turn to the same model on the next route."""
+    from src.foreground_model_routing import FOREGROUND_AVAILABILITY_STATUSES
+
+    polza_chunks = _run_provider_stream(
+        monkeypatch,
+        "https://polza.ai/api/v1/chat/completions",
+        ["data: " + json.dumps({"error": _POLZA_EMPTY_BALANCE, "status": 400})],
+    )
+    assert json.loads(polza_chunks[0].split("data: ", 1)[1])["status"] == 402
+
+    def per_model(model):
+        if model == "primary":
+            return polza_chunks
+        return ['data: {"delta": "hello"}\n\n', "data: [DONE]\n\n"]
+    chunks = _run_fallback(monkeypatch, per_model, fallback_statuses=FOREGROUND_AVAILABILITY_STATUSES)
+    assert any('"hello"' in c for c in chunks), chunks
+    assert not any(c.startswith("event: error") for c in chunks), chunks
+
+
+class _HttpErrorResponse(_ProviderResponse):
+    def __init__(self, status_code, body):
+        super().__init__([])
+        self.status_code = status_code
+        self._body = body
+
+    async def aread(self):
+        return self._body.encode()
+
+
+class _HttpErrorClient:
+    def __init__(self, status_code, body):
+        self._resp = _HttpErrorResponse(status_code, body)
+
+    def stream(self, method, url, **kwargs):
+        resp = self._resp
+
+        class _Ctx:
+            async def __aenter__(self):
+                return resp
+
+            async def __aexit__(self, *args):
+                return False
+        return _Ctx()
+
+
+@pytest.mark.parametrize("url", [
+    "https://polza.ai/api/v1/chat/completions",
+    "http://localhost:11434/api/chat",
+    "https://api.anthropic.com/v1/messages",
+    "https://chatgpt.com/backend-api/codex/responses",
+])
+@pytest.mark.parametrize("http_status, body, expected", [
+    # json.dumps escapes the Cyrillic — the classifier must decode before matching.
+    (400, json.dumps({"error": _POLZA_EMPTY_BALANCE, "status": 400}), 402),
+    (403, json.dumps({"error": {"message": "Insufficient balance"}}), 402),
+    (400, json.dumps({"error": {"message": "bad request: unknown field"}}), 400),
+    (401, json.dumps({"error": _POLZA_EMPTY_BALANCE}), 401),
+])
+def test_http_error_status_with_balance_body_becomes_402(monkeypatch, url, http_status, body, expected):
+    monkeypatch.setattr(llm_core, "_get_http_client", lambda: _HttpErrorClient(http_status, body))
+    monkeypatch.setattr(llm_core, "_is_host_dead", lambda url: False)
+    monkeypatch.setattr(llm_core, "_clear_host_dead", lambda *args, **kwargs: None)
+    monkeypatch.setattr(llm_core, "note_model_activity", lambda *args, **kwargs: None)
+
+    async def run():
+        return [
+            chunk
+            async for chunk in llm_core._stream_llm_inner(
+                url,
+                "configured-model",
+                [{"role": "user", "content": "hi"}],
+                headers={"Authorization": "Bearer test"},
+            )
+        ]
+
+    chunks = asyncio.run(run())
+    errors = [c for c in chunks if c.startswith("event: error")]
+    assert errors, chunks
+    assert json.loads(errors[0].split("data: ", 1)[1])["status"] == expected
+
+
+@pytest.mark.parametrize("http_status, body, expected", [
+    (400, json.dumps({"error": _POLZA_EMPTY_BALANCE, "status": 400}), 402),
+    (400, json.dumps({"error": {"message": "bad request"}}), 400),
+])
+def test_non_stream_http_error_with_balance_body_raises_402(monkeypatch, http_status, body, expected):
+    class _Resp:
+        status_code = http_status
+        is_success = False
+        text = body
+        headers = {}
+
+        def json(self):
+            return json.loads(body)
+
+    async def fake_post(*a, **k):
+        return _Resp()
+    monkeypatch.setattr(llm_core, "httpx_post_kimi_aware_async", fake_post)
+    monkeypatch.setattr(llm_core, "note_model_activity", lambda *args, **kwargs: None)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(llm_core.llm_call_async(
+            "https://polza.ai/api/v1/chat/completions",
+            "deepseek/deepseek-v4.1-flash",
+            [{"role": "user", "content": "balance-test-unique"}],
+            max_retries=1,
+        ))
+    assert exc.value.status_code == expected
+
+
+# Fork 2026-10-30: polza's «malformed tool call» 400 is a failed route (DeepSeek emitted raw DSML), not a bad request.
+_POLZA_BAD_TOOL_CALL = "Провайдер вернул некорректный вызов инструмента. Повторите запрос или выберите другую модель."
+
+
+@pytest.mark.parametrize("error", [
+    _POLZA_BAD_TOOL_CALL,
+    {"status": 400, "error": _POLZA_BAD_TOOL_CALL},
+    {"status": 400, "message": _POLZA_BAD_TOOL_CALL},
+])
+def test_polza_malformed_tool_call_is_a_route_failure(error):
+    assert llm_core._provider_stream_error_status(error) == 502
+
+
+def test_polza_malformed_tool_call_http_400_body_becomes_502():
+    assert llm_core._upstream_http_error_status(400, json.dumps({"error": _POLZA_BAD_TOOL_CALL, "status": 400})) == 502
+    # other 400s and other codes are untouched
+    assert llm_core._upstream_http_error_status(400, json.dumps({"error": "bad request: unknown field"})) == 400
+    assert llm_core._upstream_http_error_status(401, json.dumps({"error": _POLZA_BAD_TOOL_CALL})) == 401
+
+
+def test_polza_malformed_tool_call_in_stream_falls_back_to_next_route(monkeypatch):
+    from src.foreground_model_routing import FOREGROUND_AVAILABILITY_STATUSES
+
+    polza_chunks = _run_provider_stream(
+        monkeypatch,
+        "https://polza.ai/api/v1/chat/completions",
+        ["data: " + json.dumps({"error": _POLZA_BAD_TOOL_CALL, "status": 400})],
+    )
+    assert json.loads(polza_chunks[0].split("data: ", 1)[1])["status"] == 502
+
+    def per_model(model):
+        if model == "primary":
+            return polza_chunks
+        return ['data: {"delta": "hello"}\n\n', "data: [DONE]\n\n"]
+    chunks = _run_fallback(monkeypatch, per_model, fallback_statuses=FOREGROUND_AVAILABILITY_STATUSES)
+    assert any('"hello"' in c for c in chunks), chunks
+    assert not any(c.startswith("event: error") for c in chunks), chunks
+>>>>>>> theirs
