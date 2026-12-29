@@ -476,6 +476,74 @@ def _empty_result(url: str, error: str = "") -> dict:
 
 
 # ----------------------------------------------------------------------
+# Self-hosted Firecrawl rendering (optional)
+# ----------------------------------------------------------------------
+FIRECRAWL_MIN_CONTENT_CHARS = 300
+
+
+def _firecrawl_base() -> "str | None":
+    """Base URL of the self-hosted Firecrawl instance (env FIRECRAWL_API_URL).
+
+    When set, page rendering goes through this instance instead of plain httpx,
+    so JS-heavy pages (maps, SPA review feeds) come back with real content.
+    """
+    return (os.environ.get("FIRECRAWL_API_URL") or "").strip().rstrip("/") or None
+
+
+def _firecrawl_scrape(url: str, timeout: int) -> "dict | None":
+    """Scrape ``url`` via the self-hosted Firecrawl at FIRECRAWL_API_URL.
+
+    Returns a fetch_webpage_content-shaped dict on success, None when the
+    instance is unreachable or returned thin content (caller falls back to
+    the built-in httpx fetcher). Self-hosted Firecrawl (mendablehq) exposes
+    /v1/scrape; the cloud api.firecrawl.dev uses /v2/scrape. The instance on
+    our hosts runs with USE_DB_AUTHENTICATION=false, so no key is required;
+    FIRECRAWL_API_KEY is sent only when explicitly set for this instance.
+    """
+    base = _firecrawl_base()
+    if not base:
+        return None
+    path = "/v2/scrape" if "api.firecrawl.dev" in base else "/v1/scrape"
+    headers = {"Content-Type": "application/json"}
+    key = (os.environ.get("FIRECRAWL_API_KEY") or "").strip()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    try:
+        resp = httpx.post(
+            f"{base}{path}",
+            headers=headers,
+            json={"url": url, "formats": ["markdown"], "onlyMainContent": True,
+                  "removeBase64Images": True},
+            timeout=max(timeout, 45),
+        )
+        resp.raise_for_status()
+        data = resp.json().get("data") or {}
+        markdown = (data.get("markdown") or "").strip()
+        if len(markdown) < FIRECRAWL_MIN_CONTENT_CHARS:
+            logger.info(f"Firecrawl returned thin content for {url} ({len(markdown)} chars)")
+            return None
+        meta = data.get("metadata") or {}
+        return {
+            "url": url,
+            "title": meta.get("title") or "",
+            "content": markdown,
+            "lists": [],
+            "tables": [],
+            "code_blocks": [],
+            "meta_description": meta.get("description") or "",
+            "meta_keywords": "",
+            "js_rendered": True,
+            "js_message": "Rendered via self-hosted Firecrawl",
+            "success": True,
+            "error": "",
+            "fetched_via": "firecrawl",
+        }
+    except Exception as e:
+        logger.warning(f"Firecrawl scrape failed for {url}: {e}")
+        return None
+
+
+# ----------------------------------------------------------------------
 # Main content fetcher
 # ----------------------------------------------------------------------
 def fetch_webpage_content(url: str, timeout: int = 5, retry_attempt: int = 0,
@@ -509,6 +577,15 @@ def fetch_webpage_content(url: str, timeout: int = 5, retry_attempt: int = 0,
             logger.warning(f"Failed to read content cache for {url}: {e}")
             cache_file.unlink(missing_ok=True)
             content_cache_index.pop(cache_key, None)
+
+    # Self-hosted Firecrawl first when FIRECRAWL_API_URL is configured:
+    # JS-rendered pages come back with content instead of an empty SPA shell.
+    # PDFs stay on the built-in path (local text extraction, no browser needed).
+    if _firecrawl_base() and not url.lower().split("?", 1)[0].endswith(".pdf"):
+        fc_result = _firecrawl_scrape(url, timeout)
+        if fc_result:
+            _cache_result(cache_file, cache_key, fc_result, url)
+            return fc_result
 
     # Fetch
     try:
