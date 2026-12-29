@@ -495,15 +495,16 @@ def _firecrawl_scrape(url: str, timeout: int) -> "dict | None":
 
     Returns a fetch_webpage_content-shaped dict on success, None when the
     instance is unreachable or returned thin content (caller falls back to
-    the built-in httpx fetcher). Self-hosted Firecrawl (mendablehq) exposes
-    /v1/scrape; the cloud api.firecrawl.dev uses /v2/scrape. The instance on
-    our hosts runs with USE_DB_AUTHENTICATION=false, so no key is required;
-    FIRECRAWL_API_KEY is sent only when explicitly set for this instance.
+    the built-in httpx fetcher). The instance on our hosts runs with
+    USE_DB_AUTHENTICATION=false, so no key is required; FIRECRAWL_API_KEY is
+    sent only when explicitly set for this instance.
     """
     base = _firecrawl_base()
     if not base:
         return None
-    path = "/v2/scrape" if "api.firecrawl.dev" in base else "/v1/scrape"
+    # Both the cloud (api.firecrawl.dev) and current self-hosted images serve
+    # /v2/scrape; /v1/* is removed upstream and answers 410 Gone.
+    path = "/v2/scrape"
     headers = {"Content-Type": "application/json"}
     key = (os.environ.get("FIRECRAWL_API_KEY") or "").strip()
     if key:
